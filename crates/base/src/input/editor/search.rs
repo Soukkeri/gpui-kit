@@ -1,16 +1,26 @@
 use crate::input::InputModeKind;
 use aho_corasick::AhoCorasick;
 use gpui::{Context, Window};
+use regex::{Regex, RegexBuilder};
 use ropey::Rope;
 use std::{ops::Range, rc::Rc};
 
 use super::{InputBaseState, Replace, RopeExt as _, Search, movement::MoveDirection};
+
+/// The longest query, in bytes, that is folded beyond ASCII. Opening the search
+/// takes the selection for the query, however long it is. At this length the
+/// worst case (one letter over and over, in a megabyte of it) takes 7 ms; at
+/// four times the length it took 14 seconds.
+const FOLDED_QUERY_MAX: usize = 1024;
 
 /// Stateful, presentation-independent search engine used by text inputs.
 #[derive(Debug, Clone)]
 pub struct SearchMatcher {
     text: Rope,
     pub query: Option<AhoCorasick>,
+    /// The query with Unicode case folding, set only where ASCII folding is not
+    /// enough: a case-insensitive query with a letter outside ASCII.
+    folded: Option<Regex>,
     matched_ranges: Rc<Vec<Range<usize>>>,
     current_match_ix: usize,
     replacing: bool,
@@ -226,6 +236,7 @@ impl SearchMatcher {
         Self {
             text: "".into(),
             query: None,
+            folded: None,
             matched_ranges: Rc::new(Vec::new()),
             current_match_ix: 0,
             replacing: false,
@@ -249,6 +260,19 @@ impl SearchMatcher {
                 .build([query])
                 .expect("failed to build input search query")
         });
+        // `AhoCorasick` folds ASCII only, so "Ä" did not find "ä". The regex
+        // engine folds one letter to one letter (Unicode's simple folding) and
+        // answers in the text's own bytes, so a letter whose cases differ in
+        // length ("ẞ" and "ß") moves no range.
+        let folds = case_insensitive && !query.is_ascii() && query.len() <= FOLDED_QUERY_MAX;
+        self.folded = folds
+            .then(|| {
+                RegexBuilder::new(&regex::escape(query))
+                    .case_insensitive(true)
+                    .build()
+                    .ok()
+            })
+            .flatten();
         self.update_matches();
     }
 
@@ -315,7 +339,10 @@ impl SearchMatcher {
 
     fn update_matches(&mut self) {
         let mut ranges = Vec::new();
-        if let Some(query) = &self.query {
+        if let Some(folded) = &self.folded {
+            let text = self.text.to_string();
+            ranges.extend(folded.find_iter(&text).map(|found| found.range()));
+        } else if let Some(query) = &self.query {
             let text = self.text.to_string();
             ranges.extend(
                 query
@@ -421,5 +448,69 @@ mod tests {
         assert_eq!(matcher.len(), 2);
         assert_eq!(matcher.current_match_index(), 1);
         assert_eq!(matcher.label(), "2/2");
+    }
+
+    /// The parts of `text` that `query` finds with the case ignored.
+    fn found<'a>(text: &'a str, query: &str) -> Vec<&'a str> {
+        let mut matcher = SearchMatcher::new();
+        matcher.update(&Rope::from(text));
+        matcher.update_query(query, true);
+        let ranges = matcher.matched_ranges();
+        ranges.iter().map(|range| &text[range.clone()]).collect()
+    }
+
+    #[test]
+    fn letters_outside_ascii_match_in_either_case() {
+        for (small, capital) in [("ä", "Ä"), ("ö", "Ö"), ("å", "Å"), ("ж", "Ж")] {
+            let text = format!("{small} {capital}");
+            assert_eq!(found(&text, small), [small, capital]);
+            assert_eq!(found(&text, capital), [small, capital]);
+        }
+        assert_eq!(found("Pöytä PÖYTÄ pöytä", "pÖyTä").len(), 3);
+
+        let mut matcher = SearchMatcher::new();
+        matcher.update(&Rope::from("ä Ä"));
+        matcher.update_query("ä", false);
+        assert_eq!(&*matcher.matched_ranges(), &[0..2]);
+    }
+
+    #[test]
+    fn a_letter_with_a_mark_is_another_letter() {
+        assert_eq!(found("a A ä Ä", "a"), ["a", "A"]);
+        assert_eq!(found("a A ä Ä", "ä"), ["ä", "Ä"]);
+        assert!(found("poyta", "pöytä").is_empty());
+    }
+
+    #[test]
+    fn ranges_stay_exact_after_a_dotted_capital_i() {
+        // "İ" is two bytes and its full lower case three.
+        let text = "İİ Ääni äÄNI";
+        assert_eq!(found(text, "ääni"), ["Ääni", "äÄNI"]);
+        assert_eq!(found(text, "İ"), ["İ", "İ"]);
+    }
+
+    #[test]
+    fn ranges_stay_exact_where_the_cases_differ_in_length() {
+        // "ẞ" is three bytes and "ß" two.
+        let text = "ẞ STRAẞE straße ä";
+        assert_eq!(found(text, "straße"), ["STRAẞE", "straße"]);
+        assert_eq!(found(text, "ẞ"), ["ẞ", "ẞ", "ß"]);
+        assert_eq!(found(text, "Ä"), ["ä"]);
+    }
+
+    #[test]
+    fn a_query_is_text_and_never_a_pattern() {
+        assert_eq!(found("ä.b äxb Ä.B", "ä.b"), ["ä.b", "Ä.B"]);
+        assert_eq!(found("(ä|b)* ä", "(Ä|B)*"), ["(ä|b)*"]);
+    }
+
+    #[test]
+    fn a_query_too_long_to_fold_still_finds_itself() {
+        let longest = "ä".repeat(FOLDED_QUERY_MAX / 2);
+        assert_eq!(found(&longest, &longest.to_uppercase()).len(), 1);
+
+        let longer = "ä".repeat(FOLDED_QUERY_MAX);
+        assert_eq!(found(&longer, &longer).len(), 1);
+        assert!(found(&longer, &longer.to_uppercase()).is_empty());
     }
 }

@@ -2049,6 +2049,39 @@ impl<M: InputModeKind> InputBaseState<M> {
         cx.notify();
     }
 
+    /// Scroll so the row `offset` is on stands in the middle of the viewport,
+    /// counted in the rows on screen: a wrapped line is several of them. A
+    /// fold over it opens, since a place inside one is nowhere to be seen.
+    /// Clamped like every other scroll, so a place near either end of the text
+    /// stays where the end puts it.
+    ///
+    /// `false`, and nothing scrolled, before the first layout.
+    pub fn scroll_to_center(&mut self, offset: usize, cx: &mut Context<Self>) -> bool {
+        let Some(line_height) = self.line_height() else {
+            return false;
+        };
+        let point = self.text.offset_to_point(offset);
+        let over: Vec<usize> = self
+            .display_map
+            .folded_ranges()
+            .iter()
+            .filter(|fold| point.row > fold.start_line && point.row <= fold.end_line)
+            .map(|fold| fold.start_line)
+            .collect();
+        for start_line in over {
+            self.display_map.set_folded(start_line, false);
+        }
+        let place = self
+            .display_map
+            .buffer_pos_to_display_pos(super::BufferPoint::new(point.row, point.column));
+        let height = self.input_bounds.size.height;
+        let above = line_height * place.row - (height - line_height) / 2.;
+        let furthest = (self.scroll_size.height - height).max(px(0.));
+        self.deferred_scroll_offset = Some(gpui::point(px(0.), -above.clamp(px(0.), furthest)));
+        cx.notify();
+        true
+    }
+
     /// Laid-out line height; `None` before first layout.
     pub fn line_height(&self) -> Option<gpui::Pixels> {
         self.last_layout.as_ref().map(|l| l.line_height)
@@ -3273,6 +3306,89 @@ mod tests {
             input.read_with(cx, |state, _| {
                 assert!(state.is_editable());
                 assert_eq!(state.value(), "!changed");
+            });
+        });
+    }
+
+    /// A place is centred by the rows on screen. Counted in lines of the text,
+    /// line 150 of a file whose lines wrap in three put line 50 in the middle.
+    #[gpui::test]
+    fn test_scroll_to_center_counts_the_rows_of_wrapped_lines(cx: &mut TestAppContext) {
+        let input_view = InputView::build_editor(cx, |state| state.soft_wrap(true));
+        let mut cx = VisualTestContext::from_window(input_view.window_handle.into(), cx);
+        let input = input_view.input;
+        cx.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                let text: Vec<String> = (1..=300)
+                    .map(|i| format!("line {i} {}", "some words to wrap ".repeat(40)))
+                    .collect();
+                state.set_value(text.join("\n"), window, cx);
+            });
+        });
+        cx.run_until_parked();
+
+        for line in [150, 1, 300] {
+            cx.update(|_, cx| {
+                input.update(cx, |state, cx| {
+                    let offset = state.text.line_start_offset(line - 1);
+                    assert!(state.scroll_to_center(offset, cx));
+                });
+            });
+            cx.run_until_parked();
+            cx.update(|_, cx| {
+                input.read_with(cx, |state, _| {
+                    let row = state
+                        .display_map
+                        .buffer_line_to_display_row(line - 1);
+                    assert!(
+                        line == 1 || row >= (line - 1) * 2,
+                        "the lines wrap, or this proves nothing: line {line} is row {row}"
+                    );
+                    let line_height = state.line_height().unwrap();
+                    let height = state.input_bounds.size.height;
+                    let y = line_height * row + state.scroll_offset().y;
+                    assert!(
+                        y >= px(0.) && y + line_height <= height,
+                        "line {line} is on screen, at {y:?} of {height:?}"
+                    );
+                    if line == 150 {
+                        let middle = (height - line_height) / 2.;
+                        assert!(
+                            (y - middle).abs() <= line_height,
+                            "line {line} is in the middle, {middle:?}, not at {y:?}"
+                        );
+                    }
+                });
+            });
+        }
+    }
+
+    /// A place inside a fold is nowhere on screen, so going to it opens the
+    /// fold; the folds around other lines stay shut.
+    #[gpui::test]
+    fn test_scroll_to_center_opens_the_fold_over_the_place(cx: &mut TestAppContext) {
+        let input_view = InputView::new(cx);
+        let mut cx = VisualTestContext::from_window(input_view.window_handle.into(), cx);
+        let input = input_view.input;
+        cx.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                let text: Vec<String> = (1..=200).map(|i| format!("line {i}")).collect();
+                state.set_value(text.join("\n"), window, cx);
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            input.update(cx, |state, cx| {
+                state.display_map.set_fold_candidates(vec![
+                    super::super::FoldRange::new(10, 40),
+                    super::super::FoldRange::new(60, 90),
+                ]);
+                state.display_map.set_folded(10, true);
+                state.display_map.set_folded(60, true);
+                assert!(state.display_map.is_buffer_line_hidden(20));
+                state.scroll_to_center(state.text.line_start_offset(20), cx);
+                assert!(!state.display_map.is_buffer_line_hidden(20));
+                assert!(state.display_map.is_buffer_line_hidden(70));
             });
         });
     }

@@ -5,13 +5,14 @@ use std::ops::Range;
 use gpui::{
     App, Font, LineFragment, Pixels, Point, ShapedLine, Size, TextAlign, Window, point, px, size,
 };
-use ropey::Rope;
+use ropey::{Rope, RopeSlice};
 use smallvec::SmallVec;
 use sum_tree::{Bias, Dimensions, SumTree};
 
 use crate::input::{
-    Point as TreeSitterPoint, RopeExt,
+    Point as TreeSitterPoint, RopeExt, TabSize,
     layout::{LastLayout, WhitespaceIndicators},
+    tabs::{ExpandedTabs, tab_columns},
 };
 
 /// Controls how soft-wrapped continuation lines are indented.
@@ -29,6 +30,9 @@ pub enum WrappingIndent {
 pub(crate) struct LineItem {
     /// The byte length of the line, without the end `\n`.
     len: usize,
+    /// The bytes the line would have with its tabs written as spaces: which
+    /// line is the longest on screen.
+    expanded_len: usize,
     /// Number of leading characters of the line reserved as indentation for continuation wrapped
     /// lines, when [`WrappingIndent::Same`] is used.
     ///
@@ -102,7 +106,7 @@ impl sum_tree::Item for LineItem {
             buffer_rows: 1,
             wrap_rows: self.lines_len(),
             bytes: self.len(),
-            max_line_len: self.len(),
+            max_line_len: self.expanded_len,
             longest_row: 0,
         }
     }
@@ -146,6 +150,8 @@ pub(crate) struct TextWrapper {
     /// If is none, it means the text is not wrapped
     wrap_width: Option<Pixels>,
     wrapping_indent: WrappingIndent,
+    /// The columns between two tab stops.
+    tab_size: usize,
     /// The lines by split \n
     pub(crate) lines: SumTree<LineItem>,
 
@@ -161,6 +167,7 @@ impl TextWrapper {
             font_size,
             wrap_width,
             wrapping_indent: WrappingIndent::default(),
+            tab_size: TabSize::default().tab_size,
             lines: SumTree::new(&()),
             _initialized: false,
         }
@@ -254,6 +261,16 @@ impl TextWrapper {
         self.update_all(&self.text.clone(), cx);
     }
 
+    /// Set the columns between two tab stops.
+    pub(crate) fn set_tab_size(&mut self, tab_size: usize, cx: &mut App) {
+        if tab_size == self.tab_size {
+            return;
+        }
+
+        self.tab_size = tab_size;
+        self.update_all(&self.text.clone(), cx);
+    }
+
     pub(crate) fn set_font(&mut self, font: Font, font_size: Pixels, cx: &mut App) {
         if self.font.eq(&font) && self.font_size == font_size {
             return;
@@ -292,14 +309,17 @@ impl TextWrapper {
         let mut line_wrapper = cx
             .text_system()
             .line_wrapper(self.font.clone(), self.font_size);
+        let tab_size = self.tab_size;
         self._update(
             changed_text,
             range,
             new_text,
             &mut |line_str, wrap_width| {
-                line_wrapper
-                    .wrap_line(&[LineFragment::text(line_str)], wrap_width)
-                    .collect()
+                wrap_expanding_tabs(line_str, tab_size, |text| {
+                    line_wrapper
+                        .wrap_line(&[LineFragment::text(text)], wrap_width)
+                        .collect()
+                })
             },
         );
     }
@@ -328,6 +348,7 @@ impl TextWrapper {
 
         let mut new_lines = Vec::with_capacity(new_end_row.saturating_sub(new_start_row) + 1);
         let wrap_width = self.wrap_width;
+        let tab_size = self.tab_size;
 
         // line not contains `\n`.
         for row in new_start_row..=new_end_row {
@@ -375,6 +396,7 @@ impl TextWrapper {
 
             new_lines.push(LineItem {
                 len: line.len(),
+                expanded_len: expanded_len(&line, tab_size),
                 indent: indent_chars,
                 wrapped_lines,
             });
@@ -495,6 +517,41 @@ impl WrapDisplayPoint {
             column,
         }
     }
+}
+
+/// The bytes of `line` with its tabs written as the spaces they reach over.
+fn expanded_len(line: &RopeSlice, tab_size: usize) -> usize {
+    if !line.chunks().any(|chunk| chunk.contains('\t')) {
+        return line.len();
+    }
+    let mut column = 0;
+    line.chars().fold(0, |len, c| {
+        let reach = if c == '\t' { tab_columns(column, tab_size) } else { 1 };
+        column += reach;
+        len + if c == '\t' { reach } else { c.len_utf8() }
+    })
+}
+
+/// Wraps `line` as it is drawn, its tabs reaching to their stops, and answers
+/// in places of `line` itself. The wrapper measures a tab as the font's own
+/// glyph for it, which has no width in many fonts.
+fn wrap_expanding_tabs(
+    line: &str,
+    tab_size: usize,
+    wrap: impl FnOnce(&str) -> Vec<gpui::Boundary>,
+) -> Vec<gpui::Boundary> {
+    let tabs = ExpandedTabs::new(line, tab_size);
+    let mut boundaries = wrap(&tabs.text);
+    let mut last = 0;
+    boundaries.retain_mut(|boundary| {
+        boundary.ix = tabs.source_index(boundary.ix);
+        boundary.next_indent = tabs.source_chars(boundary.next_indent);
+        // Two breaks inside one tab are one break after it.
+        let moved = boundary.ix > last && boundary.ix < line.len();
+        last = last.max(boundary.ix);
+        moved
+    });
+    boundaries
 }
 
 /// The layout info of a line with soft wrapped lines.
@@ -981,6 +1038,34 @@ mod tests {
         }
     }
 
+    /// A tab is measured by its stop and never cut in two, and the breaks are
+    /// places in the line itself.
+    #[test]
+    fn test_wrap_expanding_tabs() {
+        let boundary = |ix, next_indent| gpui::Boundary { ix, next_indent };
+        let line = "\tab cd\tef";
+        let boundaries = wrap_expanding_tabs(line, 4, |text| {
+            assert_eq!(text, "    ab cd   ef");
+            vec![boundary(7, 4), boundary(10, 4), boundary(11, 4), boundary(14, 4)]
+        });
+        let breaks: Vec<_> = boundaries.iter().map(|b| (b.ix, b.next_indent)).collect();
+        assert_eq!(breaks, vec![(4, 1), (7, 1)]);
+
+        let boundaries = wrap_expanding_tabs("  ab cd", 4, |_| vec![boundary(5, 2)]);
+        assert_eq!((boundaries[0].ix, boundaries[0].next_indent), (5, 2));
+    }
+
+    /// Which row is the longest is asked of the lines as they are drawn.
+    #[test]
+    fn test_longest_row_counts_tabs() {
+        let mut wrapper = TextWrapper::new(test_font(), px(14.), None);
+        wrapper.tab_size = 8;
+        let text = Rope::from("a line of letters\n\t\t\tx\nb");
+        wrapper._update(&text, &(0..text.len()), &text, &mut |_, _| vec![]);
+        assert_eq!(wrapper.longest_row(), 1);
+        assert_eq!(wrapper.line(1).unwrap().len(), 4);
+    }
+
     /// The longest-row summary stays exact when the previously-longest line is shrunk.
     #[test]
     fn test_longest_row_after_shrink() {
@@ -1034,16 +1119,19 @@ mod tests {
             vec![
                 LineItem {
                     len: 2,
+                    expanded_len: 2,
                     indent: 0,
                     wrapped_lines: smallvec::smallvec![0..2],
                 },
                 LineItem {
                     len: 4,
+                    expanded_len: 4,
                     indent: 0,
                     wrapped_lines: smallvec::smallvec![0..2, 2..4],
                 },
                 LineItem {
                     len: 1,
+                    expanded_len: 1,
                     indent: 0,
                     wrapped_lines: smallvec::smallvec![0..1],
                 },
@@ -1171,24 +1259,28 @@ mod tests {
                 // range: 0..15
                 LineItem {
                     len: Rope::from("Hello, 世界!\r").len(),
+                    expanded_len: Rope::from("Hello, 世界!\r").len(),
                     indent: 0,
                     wrapped_lines: smallvec::smallvec![0..15],
                 },
                 // range: 16..36
                 LineItem {
                     len: Rope::from("This is second line.\n").len(),
+                    expanded_len: Rope::from("This is second line.\n").len(),
                     indent: 0,
                     wrapped_lines: smallvec::smallvec![0..10, 10..20],
                 },
                 // range: 37..56
                 LineItem {
                     len: Rope::from("This is third line.\n").len(),
+                    expanded_len: Rope::from("This is third line.\n").len(),
                     indent: 0,
                     wrapped_lines: smallvec::smallvec![0..9, 9..15, 15..20],
                 },
                 // range: 57..79
                 LineItem {
                     len: Rope::from("这里是第 4 行。").len(),
+                    expanded_len: Rope::from("这里是第 4 行。").len(),
                     indent: 0,
                     wrapped_lines: smallvec::smallvec![0..22],
                 },

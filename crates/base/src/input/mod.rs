@@ -53,6 +53,8 @@ mod search;
 mod selection;
 #[path = "base/state.rs"]
 mod state;
+#[path = "base/tabs.rs"]
+mod tabs;
 mod textarea;
 #[path = "base/undo_manager.rs"]
 mod undo_manager;

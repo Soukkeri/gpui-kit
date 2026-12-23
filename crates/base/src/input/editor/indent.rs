@@ -1,7 +1,7 @@
 use crate::input::InputModeKind;
 use crate::input::{
     Indent, IndentInline, InputBaseState, Outdent, OutdentInline, RopeExt, element::TextElement,
-    layout::LastLayout, mode::LayoutMode,
+    layout::LastLayout, mode::LayoutMode, tabs::tab_columns,
 };
 use gpui::{
     Bounds, Context, EntityInputHandler as _, Hsla, Path, PathBuilder, Pixels, SharedString,
@@ -40,7 +40,7 @@ impl TabSize {
         let mut count = 0;
         for ch in line.chars() {
             match ch {
-                '\t' => count += self.tab_size,
+                '\t' => count += tab_columns(count, self.tab_size),
                 ' ' => count += 1,
                 _ => break,
             }
@@ -405,8 +405,8 @@ mod tests {
         assert_eq!(tab.indent_count(&RopeSlice::from("  abc")), 2);
         assert_eq!(tab.indent_count(&RopeSlice::from("    abc")), 4);
         assert_eq!(tab.indent_count(&RopeSlice::from("\tabc")), 4);
-        assert_eq!(tab.indent_count(&RopeSlice::from("  \tabc")), 6);
-        assert_eq!(tab.indent_count(&RopeSlice::from(" \t abc  ")), 6);
+        assert_eq!(tab.indent_count(&RopeSlice::from("  \tabc")), 4);
+        assert_eq!(tab.indent_count(&RopeSlice::from(" \t abc  ")), 5);
         assert_eq!(tab.indent_count(&RopeSlice::from("abc")), 0);
     }
 }

@@ -237,6 +237,12 @@ impl DisplayMap {
         self.rebuild_fold_projection();
     }
 
+    /// Set the columns between two tab stops.
+    pub fn set_tab_size(&mut self, tab_size: usize, cx: &mut App) {
+        self.wrap_map.set_tab_size(tab_size, cx);
+        self.rebuild_fold_projection();
+    }
+
     /// Set font parameters
     pub fn set_font(&mut self, font: Font, font_size: Pixels, cx: &mut App) {
         self.wrap_map.set_font(font, font_size, cx);

@@ -24,6 +24,7 @@ use super::{
     InputBaseState, TextDecoration,
     layout::{LastLayout, WhitespaceIndicators},
     mode::LayoutMode,
+    tabs,
 };
 
 fn diagnostic_highlight_style(
@@ -1299,14 +1300,13 @@ impl<M: InputModeKind> TextElement<M> {
         window: &mut Window,
     ) -> Vec<LineLayout> {
         let is_single_line = state.is_single_line();
+        let tab_size = state.mode.tab_size().tab_size;
 
         if is_single_line {
             let text: SharedString = display_text.to_string().into();
             let aligned_runs = align_runs_to_char_boundaries(&text, runs);
             let line_runs = aligned_runs.as_deref().unwrap_or(runs);
-            let shaped_line = window
-                .text_system()
-                .shape_line(text, font_size, line_runs, None);
+            let shaped_line = tabs::shape_line(text, font_size, line_runs, tab_size, window);
 
             let line_layout = LineLayout::new()
                 .lines(smallvec::smallvec![shaped_line])
@@ -1368,9 +1368,8 @@ impl<M: InputModeKind> TextElement<M> {
                 let sub_line: SharedString = line_text[range.clone()].to_string().into();
                 let line_runs =
                     align_runs_to_char_boundaries(&sub_line, &line_runs).unwrap_or(line_runs);
-                let shaped_line = window
-                    .text_system()
-                    .shape_line(sub_line, font_size, &line_runs, None);
+                let shaped_line =
+                    tabs::shape_line(sub_line, font_size, &line_runs, tab_size, window);
 
                 wrapped_lines.push(shaped_line);
             }
@@ -1689,6 +1688,8 @@ impl<M: InputModeKind> Element for TextElement<M> {
 
         self.state.update(cx, |state, cx| {
             state.display_map.set_font(font, text_size, cx);
+            let tab_size = state.mode.tab_size().tab_size;
+            state.display_map.set_tab_size(tab_size, cx);
             state.display_map.ensure_text_prepared(&state.text, cx);
         });
 
@@ -1883,22 +1884,21 @@ impl<M: InputModeKind> Element for TextElement<M> {
         if state.is_single_line() || !state.soft_wrap {
             let longest_row = state.display_map.longest_row();
             let longest_line: SharedString = state.text.slice_line(longest_row).to_string().into();
-            longest_line_width = window
-                .text_system()
-                .shape_line(
-                    longest_line.clone(),
-                    text_size,
-                    &[TextRun {
-                        len: longest_line.len(),
-                        font: style.font(),
-                        color: gpui::black(),
-                        background_color: None,
-                        underline: None,
-                        strikethrough: None,
-                    }],
-                    wrap_width,
-                )
-                .width;
+            longest_line_width = tabs::shape_line(
+                longest_line.clone(),
+                text_size,
+                &[TextRun {
+                    len: longest_line.len(),
+                    font: style.font(),
+                    color: gpui::black(),
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                }],
+                state.mode.tab_size().tab_size,
+                window,
+            )
+            .width;
         }
         last_layout.lines = Rc::new(lines);
 

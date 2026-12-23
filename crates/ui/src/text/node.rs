@@ -1329,17 +1329,20 @@ impl CodeBlock {
                     .text_size(cx.theme().mono_font_size)
                     .relative()
                     .refine_style(&style.code_block)
-                    .child(Inline::new(
-                        "code",
-                        self.state.clone(),
-                        vec![],
-                        with_matches(
-                            self.styles(&cx.theme().highlight_theme),
-                            &self.code(),
-                            node_cx,
-                        ),
-                        node_cx.link_click_handler.clone(),
-                    ))
+                    .child(
+                        Inline::new(
+                            "code",
+                            self.state.clone(),
+                            vec![],
+                            with_matches(
+                                self.styles(&cx.theme().highlight_theme),
+                                &self.code(),
+                                node_cx,
+                            ),
+                            node_cx.link_click_handler.clone(),
+                        )
+                        .expand_tabs(),
+                    )
                     .when_some(node_cx.code_block_actions.clone(), |this, actions| {
                         this.child(
                             div()

@@ -64,12 +64,26 @@ const CHIP_HEIGHT_EM: f32 = 1.4;
 /// from its code.
 const PAD: &str = "\u{202F}";
 
+/// The columns between two tab stops of a code block.
+const CODE_TAB_SIZE: usize = 4;
+
 /// Where the display-only pads sit, as source offsets: a pad is laid out
 /// before the source character at each offset (or at the end, for the text's
 /// length). Sorted, and an offset may repeat.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 struct PadMap {
     at: Vec<usize>,
+    /// What one pad is.
+    pad: &'static str,
+}
+
+impl Default for PadMap {
+    fn default() -> Self {
+        Self {
+            at: Vec::new(),
+            pad: PAD,
+        }
+    }
 }
 
 impl PadMap {
@@ -77,7 +91,27 @@ impl PadMap {
     fn around(ranges: &[Range<usize>]) -> Self {
         let mut at: Vec<usize> = ranges.iter().flat_map(|r| [r.start, r.end]).collect();
         at.sort_unstable();
-        Self { at }
+        Self { at, pad: PAD }
+    }
+
+    /// Spaces in front of every tab, so that it reaches to its stop. The tab
+    /// itself is shown as the last of them: many fonts give it no width, and
+    /// code indented with tabs lost its indentation. Copied text keeps the tab.
+    fn tabs(text: &str) -> Self {
+        let mut at = Vec::new();
+        let mut column = 0;
+        for (ix, c) in text.char_indices() {
+            match c {
+                '\n' => column = 0,
+                '\t' => {
+                    let reach = CODE_TAB_SIZE - column % CODE_TAB_SIZE;
+                    at.extend(std::iter::repeat_n(ix, reach - 1));
+                    column += reach;
+                }
+                _ => column += 1,
+            }
+        }
+        Self { at, pad: " " }
     }
 
     fn is_empty(&self) -> bool {
@@ -85,11 +119,11 @@ impl PadMap {
     }
 
     fn display_text(&self, text: &str) -> String {
-        let mut out = String::with_capacity(text.len() + self.at.len() * PAD.len());
+        let mut out = String::with_capacity(text.len() + self.at.len() * self.pad.len());
         let mut last = 0;
         for &p in &self.at {
             out.push_str(&text[last..p]);
-            out.push_str(PAD);
+            out.push_str(self.pad);
             last = p;
         }
         out.push_str(&text[last..]);
@@ -98,7 +132,7 @@ impl PadMap {
 
     /// The display offset of the source character at `ix`.
     fn to_display(&self, ix: usize) -> usize {
-        ix + PAD.len() * self.at.partition_point(|&p| p <= ix)
+        ix + self.pad.len() * self.at.partition_point(|&p| p <= ix)
     }
 
     /// The source offset of display offset `ix`; inside a pad, the character
@@ -110,10 +144,10 @@ impl PadMap {
             if ix < pad_start {
                 break;
             }
-            if ix < pad_start + PAD.len() {
+            if ix < pad_start + self.pad.len() {
                 return p;
             }
-            shift += PAD.len();
+            shift += self.pad.len();
         }
         ix - shift
     }
@@ -122,7 +156,7 @@ impl PadMap {
     fn chip_range(&self, range: &Range<usize>) -> Range<usize> {
         let before = self.at.partition_point(|&p| p < range.start);
         let through = self.at.partition_point(|&p| p < range.end);
-        range.start + PAD.len() * before..range.end + PAD.len() * (through + 1)
+        range.start + self.pad.len() * before..range.end + self.pad.len() * (through + 1)
     }
 
     /// `runs` over the source text, turned into runs over the display text by
@@ -269,6 +303,15 @@ impl Inline {
             self.display = self.pads.display_text(&self.text).into();
         }
         self.code = code;
+        self
+    }
+
+    /// Lay the text out with its tabs reaching to their stops, as code is.
+    pub(super) fn expand_tabs(mut self) -> Self {
+        if self.text.contains('\t') {
+            self.pads = PadMap::tabs(&self.text);
+            self.display = self.pads.display_text(&self.text).replace('\t', " ").into();
+        }
         self
     }
 
@@ -601,7 +644,8 @@ impl Element for Inline {
             runs = with_font_family(runs, &self.code.ranges, family);
         }
         if !self.pads.is_empty() {
-            runs = self.pads.insert_pads(runs, &text_style.to_run(PAD.len()));
+            let pad = text_style.to_run(self.pads.pad.len());
+            runs = self.pads.insert_pads(runs, &pad);
         }
 
         self.styled_text = StyledText::new(self.display.clone()).with_runs(runs);
@@ -925,6 +969,25 @@ mod tests {
         for (ix, _) in text.char_indices() {
             assert_eq!(pads.to_source(pads.to_display(ix)), ix);
         }
+    }
+
+    #[test]
+    fn a_tab_in_code_reaches_to_its_stop_and_maps_both_ways() {
+        let text = "\tif x {\n\t\ty\n}\nab\tc";
+        let pads = PadMap::tabs(text);
+        let display = pads.display_text(text).replace('\t', " ");
+        assert_eq!(display, "    if x {\n        y\n}\nab  c");
+        for (ix, c) in text.char_indices() {
+            let at = pads.to_display(ix);
+            let shown = if c == '\t' { ' ' } else { c };
+            assert_eq!(display[at..].chars().next(), Some(shown), "char {ix}");
+            assert_eq!(pads.to_source(at), ix, "round trip {ix}");
+        }
+        assert_eq!(pads.to_source(2), 0, "inside a tab is the tab");
+
+        let runs = pads.insert_pads(vec![run(text.len())], &run(1));
+        assert_eq!(runs.iter().map(|run| run.len).sum::<usize>(), display.len());
+        assert!(PadMap::tabs("no tabs\nhere").is_empty());
     }
 
     #[test]

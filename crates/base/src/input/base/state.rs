@@ -335,6 +335,9 @@ pub struct InputBaseState<M: InputModeKind> {
     pub(crate) scroll_handle: ScrollHandle,
     /// The deferred scroll offset to apply on next layout.
     pub(crate) deferred_scroll_offset: Option<Point<Pixels>>,
+    /// Where [`Self::scroll_to_center`] went, until its row has been laid out
+    /// and the column on it can be brought in too.
+    pub(super) centered_on: Option<usize>,
     /// The size of the scrollable content.
     pub(crate) scroll_size: gpui::Size<Pixels>,
     pub(super) editor_scrollbar_snapshot: Cell<Option<EditorScrollbarSnapshot>>,
@@ -626,6 +629,7 @@ impl<M: InputModeKind> InputBaseState<M> {
             editor_scrollbar_snapshot: Cell::new(None),
             editor_paddings: Edges::default(),
             deferred_scroll_offset: None,
+            centered_on: None,
             preferred_column: None,
             placeholder: SharedString::default(),
             mask_pattern: MaskPattern::default(),
@@ -2053,7 +2057,8 @@ impl<M: InputModeKind> InputBaseState<M> {
     /// counted in the rows on screen: a wrapped line is several of them. A
     /// fold over it opens, since a place inside one is nowhere to be seen.
     /// Clamped like every other scroll, so a place near either end of the text
-    /// stays where the end puts it.
+    /// stays where the end puts it. A place past the right edge of a line that
+    /// does not wrap is brought in once its row has been drawn.
     ///
     /// `false`, and nothing scrolled, before the first layout.
     pub fn scroll_to_center(&mut self, offset: usize, cx: &mut Context<Self>) -> bool {
@@ -2078,6 +2083,7 @@ impl<M: InputModeKind> InputBaseState<M> {
         let above = line_height * place.row - (height - line_height) / 2.;
         let furthest = (self.scroll_size.height - height).max(px(0.));
         self.deferred_scroll_offset = Some(gpui::point(px(0.), -above.clamp(px(0.), furthest)));
+        self.centered_on = Some(offset);
         cx.notify();
         true
     }
@@ -3361,6 +3367,42 @@ mod tests {
                 });
             });
         }
+    }
+
+    /// The column is brought in too, on a row that had not been laid out when
+    /// the scroll was asked for; and the row stays in the middle for it.
+    #[gpui::test]
+    fn test_scroll_to_center_brings_in_a_place_far_along_its_line(cx: &mut TestAppContext) {
+        let input_view = InputView::build_editor(cx, |state| state.soft_wrap(false));
+        let mut cx = VisualTestContext::from_window(input_view.window_handle.into(), cx);
+        let input = input_view.input;
+        cx.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                let text: Vec<String> = (1..=300)
+                    .map(|i| format!("line {i} {}", "some words to pass ".repeat(60)))
+                    .collect();
+                state.set_value(text.join("\n"), window, cx);
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            input.update(cx, |state, cx| {
+                let offset = state.text.line_start_offset(149) + 900;
+                state.set_selected_range(offset..offset, cx);
+                state.scroll_to_center(offset, cx);
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            input.read_with(cx, |state, _| {
+                assert!(state.scroll_offset().x < px(0.), "the place is off to the right");
+                let line_height = state.line_height().unwrap();
+                let middle = (state.input_bounds.size.height - line_height) / 2.;
+                let y = line_height * 149. + state.scroll_offset().y;
+                assert!((y - middle).abs() <= line_height, "{y:?} is not {middle:?}");
+                assert!(state.centered_on.is_none());
+            });
+        });
     }
 
     /// A place inside a fold is nowhere on screen, so going to it opens the

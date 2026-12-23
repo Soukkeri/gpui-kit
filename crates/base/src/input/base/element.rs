@@ -2336,6 +2336,13 @@ impl<M: InputModeKind> Element for TextElement<M> {
             state.scroll_size = prepaint.scroll_size;
             state.update_scroll_offset(Some(prepaint.cursor_scroll_offset), cx);
             state.deferred_scroll_offset = None;
+            if let Some(offset) = state.centered_on.take() {
+                // After this draw: a notify inside one asks for no other.
+                let state = cx.weak_entity();
+                cx.defer(move |cx| {
+                    let _ = state.update(cx, |state, cx| state.scroll_to(offset, None, cx));
+                });
+            }
 
             cx.notify();
         });

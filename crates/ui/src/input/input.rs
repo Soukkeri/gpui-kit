@@ -2,25 +2,58 @@ use std::rc::Rc;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AccessibleAction, AnyElement, App, DefiniteLength, Edges, Entity, Hsla,
+    AccessibleAction, AnyElement, App, Context, DefiniteLength, Edges, Entity, Global, Hsla,
     InteractiveElement as _, IntoElement, ParentElement as _, Rems, RenderOnce, Role, SharedString,
     StatefulInteractiveElement as _, StyleRefinement, Styled, TextAlign, Window, div, px, relative,
 };
 
 use crate::button::{Button, ButtonRounded, ButtonVariants as _};
 use crate::input::clear_button;
-use crate::native_menu::NativeMenu;
+use crate::menu::PopupMenu;
+use crate::native_menu::{NativeMenu, show_drawn};
 use crate::spinner::Spinner;
 use crate::{ActiveTheme, Colorize, v_flex};
 use crate::{IconName, Size};
 use crate::{RoleOverride, Selectable, StyledExt, h_flex};
 use crate::{Sizable, StyleSized};
 use gpui_base::InputBase as BaseInput;
+use gpui_base::input::InputContextMenuCapabilities;
 use rust_i18n::t;
 
+use super::search::search_bar_is_drawn;
 use super::state::{TextInputState, sync_focused_input_registry};
 use super::{InputContentType, InputState, sync_native_content_type};
 use crate::ThemeStyled as _;
+
+type DrawnMenu = dyn Fn(
+    PopupMenu,
+    InputContextMenuCapabilities,
+    &mut Window,
+    &mut Context<PopupMenu>,
+) -> PopupMenu;
+
+/// The application's own right-click menu for its text fields.
+struct InputContextMenu(Rc<DrawnMenu>);
+
+impl Global for InputContextMenu {}
+
+/// Draw one [`PopupMenu`] of the application's for every text field, in place
+/// of the menu the operating system draws.
+///
+/// `build` gets an empty menu and what the field under the pointer can do. A
+/// field with a menu of its own ([`Input::context_menu`]) keeps that.
+pub fn set_input_context_menu(
+    cx: &mut App,
+    build: impl Fn(
+        PopupMenu,
+        InputContextMenuCapabilities,
+        &mut Window,
+        &mut Context<PopupMenu>,
+    ) -> PopupMenu
+    + 'static,
+) {
+    cx.set_global(InputContextMenu(Rc::new(build)));
+}
 
 fn accessibility_role(
     is_multi_line: bool,
@@ -347,14 +380,25 @@ impl Input {
     fn render_editor(
         input_state: TextInputState,
         search_panel: Option<AnyElement>,
-        _: &Window,
+        cx: &App,
     ) -> impl IntoElement {
-        v_flex().size_full().children(search_panel).child(
-            div()
-                .relative()
-                .flex_1()
-                .child(input_state.into_any_element()),
-        )
+        // The application's own bar floats over the text, so it is painted after.
+        let (above, over) = if search_bar_is_drawn(cx) {
+            (None, search_panel)
+        } else {
+            (search_panel, None)
+        };
+        v_flex()
+            .relative()
+            .size_full()
+            .children(above)
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .child(input_state.into_any_element()),
+            )
+            .children(over)
     }
 }
 
@@ -427,6 +471,15 @@ impl RenderOnce for Input {
         let custom = self.context_menu_builder.clone();
         state.on_context_menu(
             Rc::new(move |_, capabilities, position, window, cx| {
+                let drawn = cx
+                    .try_global::<InputContextMenu>()
+                    .map(|menu| menu.0.clone());
+                if let (None, Some(drawn)) = (custom.as_ref(), drawn) {
+                    show_drawn(position, window, cx, move |menu, window, cx| {
+                        drawn(menu, capabilities, window, cx)
+                    });
+                    return;
+                }
                 let menu = if let Some(custom) = custom.as_ref() {
                     custom(NativeMenu::new(), window, cx)
                 } else {
@@ -595,7 +648,7 @@ impl RenderOnce for Input {
                     .child(p)
             }))
             .when(presentation.is_multi_line(), |this| {
-                this.child(Self::render_editor(state.clone(), overlays.search, window))
+                this.child(Self::render_editor(state.clone(), overlays.search, cx))
             })
             .when(!presentation.is_multi_line(), |this| {
                 this.child(state.clone().into_any_element())

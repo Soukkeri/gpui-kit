@@ -1,11 +1,11 @@
 use ropey::Rope;
 use rust_i18n::t;
-use std::ops::Range;
+use std::{ops::Range, rc::Rc};
 
 use gpui::{
-    App, AppContext as _, Context, Empty, Entity, FocusHandle, Focusable, Half,
-    InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Render, Styled, Subscription,
-    WeakEntity, Window, actions, div, prelude::FluentBuilder as _,
+    AnyElement, App, AppContext as _, ClickEvent, Context, Empty, Entity, FocusHandle, Focusable,
+    Global, Half, InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Render, Styled,
+    Subscription, WeakEntity, Window, actions, div, prelude::FluentBuilder as _,
 };
 
 use crate::{
@@ -14,7 +14,7 @@ use crate::{
     h_flex,
     input::{
         Enter, Escape, IndentInline, Input, InputBaseState, InputEvent, InputState, OutdentInline,
-        Replace,
+        Replace, Search,
     },
     label::Label,
     v_flex,
@@ -58,6 +58,76 @@ fn prev_scroll_direction(
     }
 }
 
+/// A press on the find bar an application draws ([`set_search_bar`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SearchBarPress {
+    /// Match the letters' case, or stop.
+    Case,
+    /// Match whole words only, or stop.
+    WholeWord,
+    /// Show the replacement, or put it away.
+    ReplaceMode,
+    Previous,
+    Next,
+    /// Replace the current match.
+    Replace,
+    ReplaceAll,
+    Close,
+}
+
+type Press = dyn Fn(SearchBarPress, &mut Window, &mut App);
+
+/// What an application's find bar is drawn from.
+pub struct SearchBar {
+    pub query: Entity<InputState>,
+    /// The box for the replacement, while it is shown.
+    pub replacement: Option<Entity<InputState>>,
+    /// The text can be changed: there is a replacement to show.
+    pub replaceable: bool,
+    pub case_sensitive: bool,
+    pub whole_word: bool,
+    /// The current match, from 0, and how many there are.
+    pub current: usize,
+    pub total: usize,
+    press: Rc<Press>,
+}
+
+impl SearchBar {
+    /// The click handler for one of the bar's controls.
+    pub fn on(
+        &self,
+        press: SearchBarPress,
+    ) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
+        let act = self.press.clone();
+        move |_, window, cx| act(press, window, cx)
+    }
+
+    /// Does what a press on that control does.
+    pub fn press(&self, press: SearchBarPress, window: &mut Window, cx: &mut App) {
+        (self.press)(press, window, cx);
+    }
+}
+
+type DrawnSearchBar = dyn Fn(SearchBar, &mut Window, &mut App) -> AnyElement;
+
+struct DrawSearchBar(Rc<DrawnSearchBar>);
+
+impl Global for DrawSearchBar {}
+
+/// Draw the editors' find bar with `draw`, over the text's top right corner, in
+/// place of the panel above the text.
+pub fn set_search_bar(
+    cx: &mut App,
+    draw: impl Fn(SearchBar, &mut Window, &mut App) -> AnyElement + 'static,
+) {
+    cx.set_global(DrawSearchBar(Rc::new(draw)));
+}
+
+/// Whether the application draws the find bar ([`set_search_bar`]).
+pub(super) fn search_bar_is_drawn(cx: &App) -> bool {
+    cx.has_global::<DrawSearchBar>()
+}
+
 pub(super) struct SearchPanel<M: crate::input::overlay::OverlayMode> {
     editor: WeakEntity<InputBaseState<M>>,
     search_input: Entity<InputState>,
@@ -83,8 +153,9 @@ impl<M: crate::input::overlay::OverlayMode> SearchPanel<M> {
         window: &mut Window,
         cx: &mut App,
     ) -> Entity<Self> {
-        let search_input = cx.new(|cx| InputState::new(window, cx));
-        let replace_input = cx.new(|cx| InputState::new(window, cx));
+        let search_input = cx.new(|cx| InputState::new(window, cx).placeholder(t!("Input.Find")));
+        let replace_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder(t!("Input.Replace with")));
 
         cx.new(|cx| {
             let _subscriptions =
@@ -193,10 +264,74 @@ impl<M: crate::input::overlay::OverlayMode> SearchPanel<M> {
     }
 
     fn on_action_enter(&mut self, action: &Enter, window: &mut Window, cx: &mut Context<Self>) {
+        // In the replacement, Enter replaces and Ctrl+Enter replaces all.
+        if self
+            .replace_input
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window)
+        {
+            if action.secondary {
+                self.replace_all(window, cx);
+            } else {
+                self.replace_next(window, cx);
+            }
+            return;
+        }
         if action.shift {
             self.prev(window, cx);
         } else {
             self.next(window, cx);
+        }
+    }
+
+    /// The key that opened the panel, pressed in it.
+    fn on_action_search(&mut self, _: &Search, window: &mut Window, cx: &mut Context<Self>) {
+        self.search_input.update(cx, |input, cx| {
+            input.focus_handle(cx).focus(window, cx);
+            input.select_all(window, cx);
+        });
+    }
+
+    fn toggle_case(&mut self, cx: &mut Context<Self>) {
+        self.session.case_insensitive = !self.session.case_insensitive;
+        self.update_search_query(None, cx);
+    }
+
+    fn toggle_whole_word(&mut self, cx: &mut Context<Self>) {
+        let whole_word = !self.session.whole_word;
+        let _ = self.editor.update(cx, |state, cx| {
+            state.set_search_whole_word(whole_word, cx);
+        });
+    }
+
+    fn pressed(&mut self, press: SearchBarPress, window: &mut Window, cx: &mut Context<Self>) {
+        match press {
+            SearchBarPress::Case => self.toggle_case(cx),
+            SearchBarPress::WholeWord => self.toggle_whole_word(cx),
+            SearchBarPress::ReplaceMode => self.toggle_replace_mode(window, cx),
+            SearchBarPress::Previous => self.prev(window, cx),
+            SearchBarPress::Next => self.next(window, cx),
+            SearchBarPress::Replace => self.replace_next(window, cx),
+            SearchBarPress::ReplaceAll => self.replace_all(window, cx),
+            SearchBarPress::Close => self.hide(window, cx),
+        }
+    }
+
+    fn bar(&self, replaceable: bool, cx: &mut Context<Self>) -> SearchBar {
+        let panel = cx.entity().downgrade();
+        SearchBar {
+            query: self.search_input.clone(),
+            replacement: (replaceable && self.session.replace_mode)
+                .then(|| self.replace_input.clone()),
+            replaceable,
+            case_sensitive: !self.session.case_insensitive,
+            whole_word: self.session.whole_word,
+            current: self.session.matcher.current_match_index(),
+            total: self.session.matcher.len(),
+            press: Rc::new(move |press, window, cx| {
+                let _ = panel.update(cx, |this, cx| this.pressed(press, window, cx));
+            }),
         }
     }
 
@@ -305,7 +440,7 @@ impl<M: crate::input::overlay::OverlayMode> Focusable for SearchPanel<M> {
 }
 
 impl<M: crate::input::overlay::OverlayMode> Render for SearchPanel<M> {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if !self.session.open {
             return Empty.into_any_element();
         }
@@ -314,6 +449,27 @@ impl<M: crate::input::overlay::OverlayMode> Render for SearchPanel<M> {
         let allow_replace = self.replaceable(cx);
         if !allow_replace {
             self.session.replace_mode = false;
+        }
+
+        if let Some(draw) = cx.try_global::<DrawSearchBar>().map(|draw| draw.0.clone()) {
+            let bar = self.bar(allow_replace, cx);
+            let bar = draw(bar, window, cx);
+            return div()
+                .id("search-panel")
+                .absolute()
+                .top_0()
+                .right_0()
+                .max_w_full()
+                .key_context(CONTEXT)
+                .on_action(cx.listener(Self::on_action_enter))
+                .on_action(cx.listener(Self::on_action_escape))
+                .on_action(cx.listener(Self::on_action_tab))
+                .on_action(cx.listener(Self::on_action_tab_prev))
+                .on_action(cx.listener(Self::on_action_replace))
+                .on_action(cx.listener(Self::on_action_search))
+                .font_family(cx.theme().font_family.clone())
+                .child(bar)
+                .into_any_element();
         }
 
         v_flex()
@@ -326,6 +482,7 @@ impl<M: crate::input::overlay::OverlayMode> Render for SearchPanel<M> {
             .on_action(cx.listener(Self::on_action_tab))
             .on_action(cx.listener(Self::on_action_tab_prev))
             .on_action(cx.listener(Self::on_action_replace))
+            .on_action(cx.listener(Self::on_action_search))
             .font_family(cx.theme().font_family.clone())
             .items_center()
             .py_2()
@@ -357,10 +514,7 @@ impl<M: crate::input::overlay::OverlayMode> Render for SearchPanel<M> {
                                             .text()
                                             .icon(IconName::CaseSensitive)
                                             .on_click(cx.listener(|this, _, _, cx| {
-                                                this.session.case_insensitive =
-                                                    !this.session.case_insensitive;
-                                                this.update_search_query(None, cx);
-                                                cx.notify();
+                                                this.toggle_case(cx);
                                             })),
                                     )
                                     .small()

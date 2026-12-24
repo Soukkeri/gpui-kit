@@ -1,11 +1,12 @@
 use crate::input::InputModeKind;
 use aho_corasick::AhoCorasick;
-use gpui::{Context, Window};
+use gpui::{Context, Window, px};
 use regex::{Regex, RegexBuilder};
 use ropey::Rope;
 use std::{ops::Range, rc::Rc};
+use sum_tree::Bias;
 
-use super::{InputBaseState, Replace, RopeExt as _, Search, movement::MoveDirection};
+use super::{BufferPoint, InputBaseState, Replace, RopeExt as _, Search};
 
 /// The longest query, in bytes, that is folded beyond ASCII. Opening the search
 /// takes the selection for the query, however long it is. At this length the
@@ -21,6 +22,7 @@ pub struct SearchMatcher {
     /// The query with Unicode case folding, set only where ASCII folding is not
     /// enough: a case-insensitive query with a letter outside ASCII.
     folded: Option<Regex>,
+    whole_word: bool,
     matched_ranges: Rc<Vec<Range<usize>>>,
     current_match_ix: usize,
     replacing: bool,
@@ -31,6 +33,11 @@ pub struct SearchSession {
     pub open: bool,
     pub replace_mode: bool,
     pub case_insensitive: bool,
+    pub whole_word: bool,
+    /// How many times the search was asked for: a second Ctrl+F with the panel
+    /// open and the caret in the text has the keyboard back in the panel.
+    #[doc(hidden)]
+    pub opened: usize,
     pub query: String,
     pub replacement: String,
     pub anchor_offset: Option<usize>,
@@ -43,6 +50,8 @@ impl Default for SearchSession {
             open: false,
             replace_mode: false,
             case_insensitive: true,
+            whole_word: false,
+            opened: 0,
             query: String::new(),
             replacement: String::new(),
             anchor_offset: None,
@@ -54,6 +63,7 @@ impl Default for SearchSession {
 impl SearchSession {
     pub(crate) fn open(&mut self, replace_mode: bool, replaceable: bool) {
         self.open = true;
+        self.opened += 1;
         self.replace_mode = replace_mode && replaceable;
     }
 
@@ -120,7 +130,55 @@ impl<M: InputModeKind> InputBaseState<M> {
     ) {
         self.search_session.update_query(query, case_insensitive);
         self.search_session.matcher.update(&self.text);
+        self.show_nearest_search_match(cx);
+    }
+
+    /// Match only what stands as a word of its own.
+    pub fn set_search_whole_word(&mut self, whole_word: bool, cx: &mut Context<Self>) {
+        self.search_session.whole_word = whole_word;
+        self.search_session.matcher.set_whole_word(whole_word);
+        self.show_nearest_search_match(cx);
+    }
+
+    /// The match nearest to where the search was opened is the current one, and
+    /// is brought into view.
+    fn show_nearest_search_match(&mut self, cx: &mut Context<Self>) {
+        let matcher = &mut self.search_session.matcher;
+        if let Some(anchor) = self.search_session.anchor_offset {
+            matcher.update_cursor_by_offset(anchor);
+        }
+        let current = matcher
+            .matched_ranges
+            .get(matcher.current_match_ix)
+            .cloned();
+        if let Some(range) = current {
+            self.show_search_match(&range, cx);
+        }
         cx.notify();
+    }
+
+    /// A match that is on screen leaves the text where it is; any other comes
+    /// to the middle of it.
+    fn show_search_match(&mut self, range: &Range<usize>, cx: &mut Context<Self>) {
+        let Some(line_height) = self.line_height() else {
+            return;
+        };
+        let point = self.text.offset_to_point(range.start);
+        let folded = self
+            .display_map
+            .folded_ranges()
+            .iter()
+            .any(|fold| point.row > fold.start_line && point.row <= fold.end_line);
+        let place = self
+            .display_map
+            .buffer_pos_to_display_pos(BufferPoint::new(point.row, point.column));
+        let top = line_height * place.row + self.scroll_handle.offset().y;
+        let fits = top >= px(0.) && top + line_height <= self.input_bounds.size.height;
+        if folded || !fits {
+            self.scroll_to_center(range.start, cx);
+        } else {
+            self.scroll_to(range.end, None, cx);
+        }
     }
 
     pub fn close_search(&mut self, cx: &mut Context<Self>) {
@@ -129,20 +187,50 @@ impl<M: InputModeKind> InputBaseState<M> {
     }
 
     pub fn next_search_match(&mut self, cx: &mut Context<Self>) -> Option<Range<usize>> {
-        let previous = self.search_session.matcher.current_match_index();
+        if !self.search_session.open {
+            return self.select_search_match(true, cx);
+        }
         let range = self.search_session.matcher.next()?;
-        let direction = (self.search_session.matcher.current_match_index() > previous)
-            .then_some(MoveDirection::Down);
-        self.scroll_to(range.end, direction, cx);
+        self.show_search_match(&range, cx);
         Some(range)
     }
 
     pub fn previous_search_match(&mut self, cx: &mut Context<Self>) -> Option<Range<usize>> {
-        let previous = self.search_session.matcher.current_match_index();
+        if !self.search_session.open {
+            return self.select_search_match(false, cx);
+        }
         let range = self.search_session.matcher.next_back()?;
-        let direction = (self.search_session.matcher.current_match_index() < previous)
-            .then_some(MoveDirection::Up);
-        self.scroll_to(range.start, direction, cx);
+        self.show_search_match(&range, cx);
+        Some(range)
+    }
+
+    /// With the panel closed there is no current match to go on from: the next
+    /// one is after the caret, and it is selected.
+    fn select_search_match(
+        &mut self,
+        forward: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<Range<usize>> {
+        let selected = self.selected_range();
+        let matcher = &mut self.search_session.matcher;
+        matcher.update(&self.text);
+        let ranges = matcher.matched_ranges();
+        let last = ranges.len().checked_sub(1)?;
+        let ix = if forward {
+            ranges
+                .iter()
+                .position(|range| range.start >= selected.end)
+                .unwrap_or(0)
+        } else {
+            ranges
+                .iter()
+                .rposition(|range| range.end <= selected.start)
+                .unwrap_or(last)
+        };
+        matcher.set_current_match_index(ix);
+        let range = ranges[ix].clone();
+        self.set_selected_range(range.clone(), cx);
+        self.show_search_match(&range, cx);
         Some(range)
     }
 
@@ -164,15 +252,12 @@ impl<M: InputModeKind> InputBaseState<M> {
             return false;
         };
         let next = matcher.peek().unwrap_or_else(|| range.clone());
-        let direction = matcher
-            .has_next_without_wrap()
-            .then_some(MoveDirection::Down);
-        if direction.is_none() {
+        if !matcher.has_next_without_wrap() {
             matcher.set_current_match_index(0);
         }
         matcher.begin_replacement();
         let range_utf16 = self.range_to_utf16(&range);
-        self.scroll_to(next.end, direction, cx);
+        self.show_search_match(&next, cx);
         self.replace_text_in_range_silent(Some(range_utf16), replacement, window, cx);
         true
     }
@@ -196,8 +281,23 @@ impl<M: InputModeKind> InputBaseState<M> {
         }
         self.search_session.matcher.begin_replacement();
         let count = ranges.len();
-        self.replace_text_in_range_silent(Some(0..self.text.len()), &text.to_string(), window, cx);
-        self.scroll_to(0, Some(MoveDirection::Down), cx);
+        // The whole text is written over, and nothing on screen may move: the
+        // caret stays between the characters it was between.
+        let caret = self.cursor();
+        let before = ranges.iter().take_while(|range| range.end <= caret);
+        let caret = before.fold(caret, |at, range| {
+            (at + replacement.len()).saturating_sub(range.len())
+        });
+        let scrolled = self.scroll_handle.offset();
+        self.replace_text_in_range_silent(
+            Some(0..self.range_to_utf16(&(0..self.text.len())).end),
+            &text.to_string(),
+            window,
+            cx,
+        );
+        let caret = self.text.clip_offset(caret, Bias::Left);
+        self.set_selected_range(caret..caret, cx);
+        self.deferred_scroll_offset = Some(scrolled);
         count
     }
 
@@ -207,6 +307,8 @@ impl<M: InputModeKind> InputBaseState<M> {
 
     pub(super) fn on_action_search(&mut self, _: &Search, _: &mut Window, cx: &mut Context<Self>) {
         if !self.searchable {
+            // The key is for whatever this input stands in.
+            cx.propagate();
             return;
         }
         self.open_search(false, cx);
@@ -219,6 +321,8 @@ impl<M: InputModeKind> InputBaseState<M> {
         cx: &mut Context<Self>,
     ) {
         if !self.searchable {
+            // The key is for whatever this input stands in.
+            cx.propagate();
             return;
         }
         self.open_search(true, cx);
@@ -237,6 +341,7 @@ impl SearchMatcher {
             text: "".into(),
             query: None,
             folded: None,
+            whole_word: false,
             matched_ranges: Rc::new(Vec::new()),
             current_match_ix: 0,
             replacing: false,
@@ -273,6 +378,11 @@ impl SearchMatcher {
                     .ok()
             })
             .flatten();
+        self.update_matches();
+    }
+
+    pub fn set_whole_word(&mut self, whole_word: bool) {
+        self.whole_word = whole_word;
         self.update_matches();
     }
 
@@ -350,6 +460,9 @@ impl SearchMatcher {
                     .map(|result| result.expect("input search match").range()),
             );
         }
+        if self.whole_word {
+            ranges.retain(|range| stands_alone(&self.text, range));
+        }
         self.matched_ranges = Rc::new(ranges);
         if !self.replacing || self.is_empty() {
             self.current_match_ix = 0;
@@ -358,6 +471,15 @@ impl SearchMatcher {
         }
         self.replacing = false;
     }
+}
+
+/// Whether no letter, digit or underscore goes on past either end of `range`.
+/// An end that is none itself (the brackets of `(x)`) has no word to be part of.
+fn stands_alone(text: &Rope, range: &Range<usize>) -> bool {
+    let in_word = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_');
+    let goes_on =
+        |at: usize| in_word(text.chars_at(at).prev()) && in_word(text.chars_at(at).next());
+    !goes_on(range.start) && !goes_on(range.end)
 }
 
 impl Iterator for SearchMatcher {
@@ -400,6 +522,21 @@ mod tests {
         matcher.begin_replacement();
         matcher.update(&Rope::from("foo FOO bar"));
         assert_eq!(matcher.current_match_index(), 1);
+    }
+
+    #[test]
+    fn a_whole_word_is_not_part_of_a_longer_one() {
+        let mut matcher = SearchMatcher::new();
+        matcher.update(&Rope::from("ty\u{f6} ty ty_ (ty) 1ty \u{e4}ty"));
+        matcher.update_query("ty", true);
+        assert_eq!(matcher.len(), 6);
+        matcher.set_whole_word(true);
+        assert_eq!(&*matcher.matched_ranges(), &[5..7, 13..15]);
+        matcher.update_query("(ty)", true);
+        assert_eq!(&*matcher.matched_ranges(), &[12..16]);
+        matcher.set_whole_word(false);
+        matcher.update_query("ty", true);
+        assert_eq!(matcher.len(), 6);
     }
 
     #[test]

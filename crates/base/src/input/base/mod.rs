@@ -26,6 +26,8 @@ pub struct InputContextMenuCapabilities {
     disabled: bool,
     readonly: bool,
     code_editor: bool,
+    searchable: bool,
+    masked: bool,
     selection: bool,
     go_to_definition: bool,
     code_actions: bool,
@@ -48,6 +50,18 @@ impl InputContextMenuCapabilities {
 
     pub fn code_editor(mut self, code_editor: bool) -> Self {
         self.code_editor = code_editor;
+        self
+    }
+
+    /// Set whether the input has a find panel of its own.
+    pub fn searchable(mut self, searchable: bool) -> Self {
+        self.searchable = searchable;
+        self
+    }
+
+    /// Set whether the text is drawn as dots.
+    pub fn masked(mut self, masked: bool) -> Self {
+        self.masked = masked;
         self
     }
 
@@ -85,6 +99,16 @@ impl InputContextMenuCapabilities {
 
     pub fn is_code_editor(&self) -> bool {
         self.code_editor
+    }
+
+    pub fn is_searchable(&self) -> bool {
+        self.searchable
+    }
+
+    /// Whether the text is drawn as dots: it can be typed and pasted over,
+    /// and never taken out.
+    pub fn is_masked(&self) -> bool {
+        self.masked
     }
 
     pub fn has_selection(&self) -> bool {

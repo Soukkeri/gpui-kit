@@ -44,7 +44,17 @@ impl FallbackMenuOverlay {
         cx: &mut Context<Self>,
     ) {
         let menu = build_popup(items, action_context, window, cx);
+        self.show_menu(menu, position, window, cx);
+    }
 
+    /// Show a menu that is built already, anchored at `position`.
+    fn show_menu(
+        &mut self,
+        menu: Entity<PopupMenu>,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let subscription = cx.subscribe(&menu, |this, _, _: &DismissEvent, cx| {
             this.active = None;
             cx.notify();
@@ -126,6 +136,30 @@ impl Render for FallbackMenuOverlay {
         }
         root
     }
+}
+
+/// Show a drawn menu through [`Root`]'s overlay. Its keys are looked up, and
+/// the keyboard goes back, where the keyboard was.
+pub(crate) fn show_drawn(
+    position: Point<Pixels>,
+    window: &mut Window,
+    cx: &mut App,
+    build: impl FnOnce(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu,
+) {
+    let action_context = window.focused(cx);
+    let Some(overlay) = Root::native_menu_overlay(window, cx) else {
+        return;
+    };
+    let menu = PopupMenu::build(window, cx, move |menu, window, cx| {
+        let menu = match action_context {
+            Some(handle) => menu.action_context(handle),
+            None => menu,
+        };
+        build(menu, window, cx)
+    });
+    overlay.update(cx, |overlay, cx| {
+        overlay.show_menu(menu, position, window, cx);
+    });
 }
 
 /// Show the fallback popup menu through [`Root`]'s overlay.

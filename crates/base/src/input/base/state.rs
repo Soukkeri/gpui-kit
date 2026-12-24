@@ -527,6 +527,8 @@ impl<M: InputModeKind> InputBaseState<M> {
             .disabled(self.disabled)
             .readonly(self.readonly)
             .code_editor(self.is_code_editor())
+            .searchable(self.searchable)
+            .masked(self.masked)
             .selection(!self.selected_range.is_empty())
             .go_to_definition(go_to_definition)
             .code_actions(code_actions)
@@ -1914,7 +1916,8 @@ impl<M: InputModeKind> InputBaseState<M> {
     }
 
     pub(super) fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
-        if self.selected_range.is_empty() {
+        // What is drawn as dots stays where it is, as in a browser.
+        if self.selected_range.is_empty() || self.masked {
             return;
         }
 
@@ -1923,7 +1926,7 @@ impl<M: InputModeKind> InputBaseState<M> {
     }
 
     pub(super) fn cut(&mut self, _: &Cut, window: &mut Window, cx: &mut Context<Self>) {
-        if self.selected_range.is_empty() {
+        if self.selected_range.is_empty() || self.masked {
             return;
         }
 
@@ -3258,6 +3261,87 @@ mod tests {
         assert_eq!(calls.get(), 1);
     }
 
+    /// Typing in the find bar goes to the match nearest to where it was opened,
+    /// and replacing all moves neither the caret nor the text on screen.
+    #[gpui::test]
+    fn a_search_goes_to_the_nearest_match_and_replacing_all_keeps_the_place(
+        cx: &mut TestAppContext,
+    ) {
+        let input_view = InputView::new(cx);
+        let mut cx = VisualTestContext::from_window(input_view.window_handle.into(), cx);
+        let input = input_view.input;
+        let text = (0..200)
+            .map(|line| format!("row {line} \u{e4}\n"))
+            .collect::<String>();
+        cx.update(|window, cx| {
+            input.update(cx, |state, cx| state.set_value(text, window, cx));
+            window.draw(cx).clear(cx);
+            input.update(cx, |state, cx| {
+                let at = state.text.to_string().find("row 100").unwrap();
+                state.set_selected_range(at..at, cx);
+                state.search_session.open(false, true);
+                state.search_session.anchor_offset = Some(at);
+                state.set_search_query("row", true, cx);
+                assert_eq!(state.search_session.matcher.current_match_index(), 100);
+                assert_eq!(
+                    state.next_search_match(cx).map(|range| range.start > at),
+                    Some(true)
+                );
+
+                let scrolled = state.scroll_handle.offset();
+                assert_eq!(state.replace_all_search_matches("line", window, cx), 200);
+                assert!(state.text.to_string().starts_with("line 0 \u{e4}\nline 1"));
+                assert_eq!(
+                    state.cursor(),
+                    state.text.to_string().find("line 100").unwrap()
+                );
+                assert_eq!(state.deferred_scroll_offset, Some(scrolled));
+
+                // Closed, F3 goes on from the caret and selects what it finds.
+                state.set_search_query("line", true, cx);
+                state.close_search(cx);
+                let caret = state.cursor();
+                assert_eq!(state.next_search_match(cx), Some(caret..caret + 4));
+                assert_eq!(state.selected_range(), caret..caret + 4);
+                let after = state.next_search_match(cx).unwrap();
+                assert!(after.start > caret + 4);
+                assert_eq!(state.previous_search_match(cx), Some(caret..caret + 4));
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn a_masked_text_is_neither_copied_nor_cut(cx: &mut TestAppContext) {
+        let input_view = InputView::build(cx, |state| state);
+        let mut cx = VisualTestContext::from_window(input_view.window_handle.into(), cx);
+        let input = input_view.input;
+        let held = |cx: &mut VisualTestContext| {
+            cx.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()))
+        };
+
+        cx.update(|window, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string("before".into()));
+            input.update(cx, |state, cx| {
+                state.set_value("secret", window, cx);
+                state.masked = true;
+                state.set_selected_range(0..6, cx);
+                assert!(state.context_menu_capabilities().is_masked());
+                state.copy(&Copy, window, cx);
+                state.cut(&Cut, window, cx);
+                assert_eq!(state.value().as_ref(), "secret");
+            });
+        });
+        assert_eq!(held(&mut cx).as_deref(), Some("before"));
+
+        cx.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                state.masked = false;
+                state.copy(&Copy, window, cx);
+            });
+        });
+        assert_eq!(held(&mut cx).as_deref(), Some("secret"));
+    }
+
     #[gpui::test]
     fn test_readonly_rejects_user_edits_only(cx: &mut TestAppContext) {
         let input_view = InputView::new(cx);
@@ -3343,9 +3427,7 @@ mod tests {
             cx.run_until_parked();
             cx.update(|_, cx| {
                 input.read_with(cx, |state, _| {
-                    let row = state
-                        .display_map
-                        .buffer_line_to_display_row(line - 1);
+                    let row = state.display_map.buffer_line_to_display_row(line - 1);
                     assert!(
                         line == 1 || row >= (line - 1) * 2,
                         "the lines wrap, or this proves nothing: line {line} is row {row}"
@@ -3395,7 +3477,10 @@ mod tests {
         cx.run_until_parked();
         cx.update(|_, cx| {
             input.read_with(cx, |state, _| {
-                assert!(state.scroll_offset().x < px(0.), "the place is off to the right");
+                assert!(
+                    state.scroll_offset().x < px(0.),
+                    "the place is off to the right"
+                );
                 let line_height = state.line_height().unwrap();
                 let middle = (state.input_bounds.size.height - line_height) / 2.;
                 let y = line_height * 149. + state.scroll_offset().y;

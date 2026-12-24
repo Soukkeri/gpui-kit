@@ -265,6 +265,16 @@ Input:
     zh-CN: 增加
     zh-HK: 增加
     zh-TW: 增加
+  Find:
+    en: Find
+    zh-CN: 查找
+    zh-HK: 尋找
+    zh-TW: 尋找
+  Replace with:
+    en: Replace with
+    zh-CN: 替换为
+    zh-HK: 替換為
+    zh-TW: 取代為
   Replace:
     en: Replace
     zh-CN: 替换

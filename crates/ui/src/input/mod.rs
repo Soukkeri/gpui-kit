@@ -39,5 +39,6 @@ pub use input::*;
 pub use lsp_types::Position;
 pub use number_input::{NumberInput, NumberInputEvent, NumberStep, StepAction};
 pub use otp_input::*;
+pub use search::{SearchBar, SearchBarPress, set_search_bar};
 pub use state::AnyInputState;
 pub use textarea::Textarea;

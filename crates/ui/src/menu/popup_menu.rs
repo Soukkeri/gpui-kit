@@ -880,7 +880,11 @@ impl PopupMenu {
     fn confirm(&mut self, _: &Confirm, window: &mut Window, cx: &mut Context<Self>) {
         match self.selected_index {
             Some(index) => {
-                let item = self.menu_items.get(index);
+                // A disabled item answers Enter no more than it answers a click.
+                let item = self
+                    .menu_items
+                    .get(index)
+                    .filter(|item| item.is_clickable());
                 match item {
                     Some(PopupMenuItem::Item {
                         handler, action, ..
@@ -947,27 +951,24 @@ impl PopupMenu {
         }
 
         let last_clickable_ix = self.clickable_menu_items().last().map(|(ix, _)| ix);
-        self.set_selected_index(last_clickable_ix.unwrap_or(0), cx);
+        if let Some(ix) = last_clickable_ix {
+            self.set_selected_index(ix, cx);
+        }
     }
 
     fn select_down(&mut self, _: &SelectDown, _: &mut Window, cx: &mut Context<Self>) {
         cx.stop_propagation();
-        let Some(ix) = self.selected_index else {
-            self.set_selected_index(0, cx);
-            return;
-        };
-
-        if let Some((next_ix, _)) = self
-            .menu_items
-            .iter()
-            .enumerate()
-            .find(|(i, item)| *i > ix && item.is_clickable())
-        {
-            self.set_selected_index(next_ix, cx);
-            return;
+        let after = self.selected_index.map_or(0, |ix| ix + 1);
+        let mut clickable = self.clickable_menu_items().map(|(ix, _)| ix);
+        let first = clickable.next();
+        let next = first
+            .into_iter()
+            .chain(clickable)
+            .find(|ix| *ix >= after)
+            .or(first);
+        if let Some(ix) = next {
+            self.set_selected_index(ix, cx);
         }
-
-        self.set_selected_index(0, cx);
     }
 
     fn select_left(&mut self, _: &SelectLeft, window: &mut Window, cx: &mut Context<Self>) {
@@ -1016,7 +1017,8 @@ impl PopupMenu {
         if let Some(active_submenu) = self.active_submenu() {
             // Focus the submenu, so that can be handle the action.
             active_submenu.update(cx, |view, cx| {
-                view.set_selected_index(0, cx);
+                let first = view.clickable_menu_items().next().map(|(ix, _)| ix);
+                view.set_selected_index(first.unwrap_or(0), cx);
                 view.focus_handle.focus(window, cx);
             });
             cx.notify();
@@ -1551,6 +1553,49 @@ mod tests {
                 ..parent
             }
         );
+    }
+
+    /// The first press of the down arrow took a disabled first item, and
+    /// Enter then ran it.
+    #[gpui::test]
+    fn the_keyboard_passes_over_a_disabled_item_and_never_runs_one(cx: &mut gpui::TestAppContext) {
+        cx.update(crate::theme::init);
+        let ran = Rc::new(std::cell::Cell::new(0));
+        let item = |label: &str, disabled: bool| {
+            let ran = ran.clone();
+            PopupMenuItem::new(label.to_string())
+                .disabled(disabled)
+                .on_click(move |_, _, _| ran.set(ran.get() + 1))
+        };
+        let items = [
+            item("Cut", true),
+            item("Paste", false),
+            item("Undo", true),
+            item("Find", false),
+        ];
+        let window = cx.add_window(|_, cx| {
+            items
+                .into_iter()
+                .fold(PopupMenu::new(cx), |menu, item| menu.item(item))
+        });
+        window
+            .update(cx, |menu, window, cx| {
+                // Round to the first that can be run.
+                for expected in [1, 3, 1] {
+                    menu.select_down(&SelectDown, window, cx);
+                    assert_eq!(menu.selected_index, Some(expected));
+                }
+                menu.select_up(&SelectUp, window, cx);
+                assert_eq!(menu.selected_index, Some(3));
+
+                menu.selected_index = Some(0);
+                menu.confirm(&Confirm { secondary: false }, window, cx);
+                assert_eq!(ran.get(), 0);
+                menu.selected_index = Some(1);
+                menu.confirm(&Confirm { secondary: false }, window, cx);
+                assert_eq!(ran.get(), 1);
+            })
+            .unwrap();
     }
 
     #[gpui::test]

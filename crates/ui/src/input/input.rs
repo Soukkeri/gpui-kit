@@ -10,7 +10,7 @@ use gpui::{
 use crate::button::{Button, ButtonRounded, ButtonVariants as _};
 use crate::input::clear_button;
 use crate::menu::PopupMenu;
-use crate::native_menu::{NativeMenu, show_drawn};
+use crate::native_menu::{NativeMenu, is_shown, show_drawn};
 use crate::spinner::Spinner;
 use crate::{ActiveTheme, Colorize, v_flex};
 use crate::{IconName, Size};
@@ -53,6 +53,13 @@ pub fn set_input_context_menu(
     + 'static,
 ) {
     cx.set_global(InputContextMenu(Rc::new(build)));
+    gpui_base::set_popover_press_keeper(cx, input_context_menu_is_shown);
+}
+
+/// Whether the menu of a text field is up. A press outside the field may be one
+/// on its menu, which is no reason for the field to settle.
+pub fn input_context_menu_is_shown(window: &mut Window, cx: &mut App) -> bool {
+    is_shown(window, cx)
 }
 
 fn accessibility_role(
@@ -1049,5 +1056,96 @@ mod tests {
             });
             assert_eq!(cx.update(|window, cx| window.focused_input(cx)), None);
         }
+    }
+
+    /// A rename box closes on blur: with the keyboard gone to the menu the box
+    /// was gone too, and its Copy went to whatever had the keyboard next.
+    #[gpui::test]
+    fn a_text_menu_leaves_the_keyboard_in_its_field(cx: &mut gpui::TestAppContext) {
+        use crate::{Root, menu::PopupMenuItem};
+        use gpui::{AppContext as _, Focusable as _, Modifiers, MouseButton, Render, point};
+        use std::cell::{Cell, RefCell};
+
+        struct Probe(Entity<InputState>);
+        impl Render for Probe {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size_full().child(Input::new(&self.0))
+            }
+        }
+
+        cx.update(crate::init);
+        let ran = Rc::new(Cell::new(0));
+        cx.update(|cx| {
+            let ran = ran.clone();
+            set_input_context_menu(cx, move |menu, _, _, _| {
+                let ran = ran.clone();
+                menu.item(PopupMenuItem::new("Cut").disabled(true)).item(
+                    PopupMenuItem::new("Copy").on_click(move |_, _, _| ran.set(ran.get() + 1)),
+                )
+            });
+        });
+        let held = Rc::new(RefCell::new(None));
+        let (_, cx) = cx.add_window_view({
+            let held = held.clone();
+            move |window, cx| {
+                let input = cx.new(|cx| InputState::new(window, cx).default_value("name"));
+                *held.borrow_mut() = Some(input.clone());
+                let probe = cx.new(|_| Probe(input));
+                Root::new(probe, window, cx)
+            }
+        });
+        let input = held.borrow().clone().unwrap();
+        let blurred = Rc::new(Cell::new(0));
+        let _seen = cx.update(|window, cx| {
+            input.update(cx, |input, cx| input.focus(window, cx));
+            let blurred = blurred.clone();
+            cx.subscribe(&input, move |_, event: &gpui_base::input::InputEvent, _| {
+                if matches!(event, gpui_base::input::InputEvent::Blur) {
+                    blurred.set(blurred.get() + 1);
+                }
+            })
+        });
+        let draw = |cx: &mut gpui::VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+        };
+        let shown = |cx: &mut gpui::VisualTestContext| {
+            cx.update(|window, cx| input_context_menu_is_shown(window, cx))
+        };
+        let at = point(px(20.), px(10.));
+        let open = |cx: &mut gpui::VisualTestContext| {
+            draw(cx);
+            cx.simulate_mouse_down(at, MouseButton::Right, Modifiers::default());
+            cx.simulate_mouse_up(at, MouseButton::Right, Modifiers::default());
+            draw(cx);
+        };
+
+        open(cx);
+        assert!(shown(cx));
+        cx.simulate_keystrokes("down x enter");
+        draw(cx);
+        assert!(!shown(cx));
+        assert_eq!(ran.get(), 1, "the one row that can be run");
+
+        open(cx);
+        cx.simulate_keystrokes("escape");
+        draw(cx);
+        assert!(!shown(cx));
+
+        // A press on a row, 60 px down and right of the pointer's corner.
+        open(cx);
+        cx.simulate_click(at + point(px(30.), px(44.)), Modifiers::default());
+        draw(cx);
+        assert_eq!(ran.get(), 2);
+
+        assert_eq!(blurred.get(), 0, "the field never lost the keyboard");
+        cx.update(|window, cx| {
+            assert!(input.read(cx).focus_handle(cx).is_focused(window));
+            assert_eq!(
+                input.read(cx).value().as_ref(),
+                "name",
+                "nothing was typed under the menu"
+            );
+        });
     }
 }

@@ -42,7 +42,7 @@ mod windows;
 // Drawn-menu fallback (used on platforms without an OS-native popup, e.g. Linux).
 // Compiled on all platforms because `Root` holds the overlay entity.
 mod fallback;
-pub(crate) use fallback::{FallbackMenuOverlay, show_drawn};
+pub(crate) use fallback::{FallbackMenuOverlay, is_shown, show_drawn};
 
 enum NativeMenuItem {
     Separator,

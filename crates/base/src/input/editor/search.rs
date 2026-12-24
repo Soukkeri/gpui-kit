@@ -1,6 +1,6 @@
 use crate::input::InputModeKind;
 use aho_corasick::AhoCorasick;
-use gpui::{Context, Window, px};
+use gpui::{Context, Pixels, Size, Window, px};
 use regex::{Regex, RegexBuilder};
 use ropey::Rope;
 use std::{ops::Range, rc::Rc};
@@ -41,6 +41,9 @@ pub struct SearchSession {
     pub query: String,
     pub replacement: String,
     pub anchor_offset: Option<usize>,
+    /// How much of the text's top right corner a floating find bar covers.
+    #[doc(hidden)]
+    pub covered: Size<Pixels>,
     pub matcher: SearchMatcher,
 }
 
@@ -55,6 +58,7 @@ impl Default for SearchSession {
             query: String::new(),
             replacement: String::new(),
             anchor_offset: None,
+            covered: Size::default(),
             matcher: SearchMatcher::new(),
         }
     }
@@ -133,6 +137,11 @@ impl<M: InputModeKind> InputBaseState<M> {
         self.show_nearest_search_match(cx);
     }
 
+    #[doc(hidden)]
+    pub fn set_search_covered(&mut self, covered: Size<Pixels>) {
+        self.search_session.covered = covered;
+    }
+
     /// Match only what stands as a word of its own.
     pub fn set_search_whole_word(&mut self, whole_word: bool, cx: &mut Context<Self>) {
         self.search_session.whole_word = whole_word;
@@ -174,7 +183,12 @@ impl<M: InputModeKind> InputBaseState<M> {
             .buffer_pos_to_display_pos(BufferPoint::new(point.row, point.column));
         let top = line_height * place.row + self.scroll_handle.offset().y;
         let fits = top >= px(0.) && top + line_height <= self.input_bounds.size.height;
-        if folded || !fits {
+        let covered = self.search_session.covered;
+        let behind_the_bar = top < covered.height
+            && self
+                .range_to_bounds(range)
+                .is_some_and(|at| at.right() > self.input_bounds.right() - covered.width);
+        if folded || !fits || behind_the_bar {
             self.scroll_to_center(range.start, cx);
         } else {
             self.scroll_to(range.end, None, cx);

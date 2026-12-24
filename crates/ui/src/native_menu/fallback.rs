@@ -22,7 +22,7 @@ pub(crate) struct FallbackMenuOverlay {
 struct ActiveMenu {
     menu: Entity<PopupMenu>,
     position: Point<Pixels>,
-    _subscription: Subscription,
+    _subscriptions: Vec<Subscription>,
 }
 
 impl FallbackMenuOverlay {
@@ -55,16 +55,56 @@ impl FallbackMenuOverlay {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let subscription = cx.subscribe(&menu, |this, _, _: &DismissEvent, cx| {
+        menu.focus_handle(cx).focus(window, cx);
+        self.put(menu, position, Vec::new(), cx);
+    }
+
+    /// Show a menu that leaves the keyboard where it is, as a menu the
+    /// operating system draws does. A text field that lost it would settle: a
+    /// rename box closes on blur, a grid's cell commits, a file saves itself.
+    /// The menu hears its keys before anything else does instead.
+    fn show_beside_focus(
+        &mut self,
+        menu: Entity<PopupMenu>,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        menu.update(cx, |menu, _| menu.leave_focus());
+        let shown_in = window.window_handle();
+        let keys = cx.intercept_keystrokes({
+            let menu = menu.downgrade();
+            move |event, window, cx| {
+                if window.window_handle() == shown_in {
+                    _ = menu.update(cx, |menu, cx| {
+                        menu.key_beside_focus(&event.keystroke, window, cx);
+                    });
+                }
+            }
+        });
+        let away = cx.observe_window_activation(window, |this, window, cx| {
+            if !window.is_window_active() && this.active.take().is_some() {
+                cx.notify();
+            }
+        });
+        self.put(menu, position, vec![keys, away], cx);
+    }
+
+    fn put(
+        &mut self,
+        menu: Entity<PopupMenu>,
+        position: Point<Pixels>,
+        mut subscriptions: Vec<Subscription>,
+        cx: &mut Context<Self>,
+    ) {
+        subscriptions.push(cx.subscribe(&menu, |this, _, _: &DismissEvent, cx| {
             this.active = None;
             cx.notify();
-        });
-        menu.focus_handle(cx).focus(window, cx);
-
+        }));
         self.active = Some(ActiveMenu {
             menu,
             position,
-            _subscription: subscription,
+            _subscriptions: subscriptions,
         });
         cx.notify();
     }
@@ -138,8 +178,13 @@ impl Render for FallbackMenuOverlay {
     }
 }
 
-/// Show a drawn menu through [`Root`]'s overlay. Its keys are looked up, and
-/// the keyboard goes back, where the keyboard was.
+/// Whether a menu stands in [`Root`]'s overlay.
+pub(crate) fn is_shown(window: &mut Window, cx: &mut App) -> bool {
+    Root::native_menu_overlay(window, cx).is_some_and(|overlay| overlay.read(cx).active.is_some())
+}
+
+/// Show a drawn menu through [`Root`]'s overlay. The keyboard stays where it
+/// is, and the chords beside the items are looked up there.
 pub(crate) fn show_drawn(
     position: Point<Pixels>,
     window: &mut Window,
@@ -158,7 +203,7 @@ pub(crate) fn show_drawn(
         build(menu, window, cx)
     });
     overlay.update(cx, |overlay, cx| {
-        overlay.show_menu(menu, position, window, cx);
+        overlay.show_beside_focus(menu, position, window, cx);
     });
 }
 

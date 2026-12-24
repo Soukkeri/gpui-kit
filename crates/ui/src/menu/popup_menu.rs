@@ -7,7 +7,7 @@ use crate::{ActiveTheme, ElementExt, Icon, IconName, Sizable as _, h_flex, v_fle
 use crate::{Side, Size, kbd::Kbd};
 use gpui::{
     Action, Anchor, AnyElement, App, AppContext, Bounds, Context, DismissEvent, Edges, Entity,
-    EventEmitter, FocusHandle, Focusable, InteractiveElement, IntoElement, KeyBinding,
+    EventEmitter, FocusHandle, Focusable, InteractiveElement, IntoElement, KeyBinding, Keystroke,
     ParentElement, Pixels, Render, Role, ScrollHandle, SharedString, StatefulInteractiveElement,
     Styled, WeakEntity, Window, anchored, deferred, div, prelude::FluentBuilder, px, rems,
 };
@@ -338,6 +338,8 @@ pub struct PopupMenu {
     /// per level matters because GPUI caps nested deferred depth (see
     /// `prepaint_deferred_draws`).
     priority: usize,
+    /// A press on the menu does not take the keyboard either.
+    leaves_focus: bool,
 
     _subscriptions: Vec<Subscription>,
 }
@@ -363,6 +365,7 @@ impl PopupMenu {
             item_metrics: ItemMetrics::default(),
             submenu_anchor: (Anchor::TopLeft, Pixels::ZERO),
             priority: gpui_base::POPUP_PRIORITY,
+            leaves_focus: false,
             _subscriptions: vec![],
         }
     }
@@ -383,6 +386,37 @@ impl PopupMenu {
     pub fn action_context(mut self, handle: FocusHandle) -> Self {
         self.action_context = Some(handle);
         self
+    }
+
+    /// The keyboard stays with what the menu was opened over; the menu is told
+    /// its keys with [`Self::key_beside_focus`]. For a menu without submenus.
+    pub(crate) fn leave_focus(&mut self) {
+        self.leaves_focus = true;
+    }
+
+    /// A key pressed while the menu is up and the keyboard is elsewhere. A
+    /// chord closes the menu and goes on to where the keyboard is; a plain key
+    /// is the menu's, and a letter does nothing, so that none lands in the text
+    /// under it.
+    pub(crate) fn key_beside_focus(
+        &mut self,
+        keystroke: &Keystroke,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let modifiers = keystroke.modifiers;
+        if modifiers.control || modifiers.alt || modifiers.platform {
+            self.dismiss(&Cancel, window, cx);
+            return;
+        }
+        match keystroke.key.as_str() {
+            "up" => self.select_up(&SelectUp, window, cx),
+            "down" => self.select_down(&SelectDown, window, cx),
+            "enter" => self.confirm(&Confirm { secondary: false }, window, cx),
+            "escape" => self.dismiss(&Cancel, window, cx),
+            _ => {}
+        }
+        cx.stop_propagation();
     }
 
     pub(crate) fn set_action_context(
@@ -1488,7 +1522,9 @@ impl Render for PopupMenu {
             .id("popup-menu")
             .role(Role::Menu)
             .key_context(CONTEXT)
-            .track_focus(&self.focus_handle)
+            .when(!self.leaves_focus, |this| {
+                this.track_focus(&self.focus_handle)
+            })
             .on_action(cx.listener(Self::select_up))
             .on_action(cx.listener(Self::select_down))
             .on_action(cx.listener(Self::select_left))

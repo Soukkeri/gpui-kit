@@ -2,9 +2,9 @@ use std::rc::Rc;
 
 use gpui::{
     Anchor, AnyElement, App, Context, DismissEvent, ElementId, EventEmitter, FocusHandle,
-    Focusable, InteractiveElement as _, IntoElement, KeyBinding, MouseButton, ParentElement as _,
-    Render, RenderOnce, Role, StatefulInteractiveElement as _, Subscription, Window, div,
-    prelude::FluentBuilder as _,
+    Focusable, Global, InteractiveElement as _, IntoElement, KeyBinding, MouseButton,
+    ParentElement as _, Render, RenderOnce, Role, StatefulInteractiveElement as _, Subscription,
+    Window, div, prelude::FluentBuilder as _,
 };
 
 use crate::{DeferredPopover, GlobalState, Popup, Selectable, actions::Cancel};
@@ -13,6 +13,21 @@ const CONTEXT: &str = "Popover";
 
 pub(crate) fn init(cx: &mut App) {
     cx.bind_keys([KeyBinding::new("escape", Cancel, Some(CONTEXT))]);
+}
+
+type PressKept = dyn Fn(&mut Window, &mut App) -> bool;
+
+struct KeepsPress(Rc<PressKept>);
+
+impl Global for KeepsPress {}
+
+/// Leave the popovers open under a press that `kept` answers `true` for: one on
+/// a menu that was opened from inside a popover and stands outside its bounds.
+pub fn set_popover_press_keeper(
+    cx: &mut App,
+    kept: impl Fn(&mut Window, &mut App) -> bool + 'static,
+) {
+    cx.set_global(KeepsPress(Rc::new(kept)));
 }
 
 type OpenChangeHandler = Rc<dyn Fn(&bool, &mut Window, &mut App)>;
@@ -296,6 +311,10 @@ impl RenderOnce for Popover {
                 this.on_mouse_down_out({
                     let state = state.clone();
                     move |_, window, cx| {
+                        let kept = cx.try_global::<KeepsPress>().map(|kept| kept.0.clone());
+                        if kept.is_some_and(|kept| kept(window, cx)) {
+                            return;
+                        }
                         state.update(cx, |state, cx| state.dismiss(window, cx));
                         cx.notify(parent_view_id);
                     }

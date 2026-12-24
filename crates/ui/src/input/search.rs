@@ -469,6 +469,12 @@ impl<M: crate::input::overlay::OverlayMode> Render for SearchPanel<M> {
                 .on_action(cx.listener(Self::on_action_search))
                 .font_family(cx.theme().font_family.clone())
                 .child(bar)
+                .on_prepaint({
+                    let editor = self.editor.clone();
+                    move |bounds, _, cx| {
+                        let _ = editor.update(cx, |state, _| state.set_search_covered(bounds.size));
+                    }
+                })
                 .into_any_element();
         }
 

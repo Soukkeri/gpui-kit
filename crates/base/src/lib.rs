@@ -118,7 +118,7 @@ pub use number_input::{
 };
 pub use otp_input::{OtpInput, OtpState};
 pub use pagination::{Pagination, PaginationItem, PaginationState};
-pub use popover::{Popover, PopoverState};
+pub use popover::{Popover, PopoverState, set_popover_press_keeper};
 pub use popup::{POPUP_PRIORITY, Popup};
 pub use positioner::{Align, Positioner, ResolvedPosition};
 pub use progress::{Progress, ProgressIndicator, ProgressTrack};

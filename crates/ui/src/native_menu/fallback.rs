@@ -72,22 +72,47 @@ impl FallbackMenuOverlay {
     ) {
         menu.update(cx, |menu, _| menu.leave_focus());
         let shown_in = window.window_handle();
+        let held = window.focused(cx);
         let keys = cx.intercept_keystrokes({
             let menu = menu.downgrade();
+            let held = held.clone();
             move |event, window, cx| {
-                if window.window_handle() == shown_in {
-                    _ = menu.update(cx, |menu, cx| {
-                        menu.key_beside_focus(&event.keystroke, window, cx);
-                    });
+                if window.window_handle() != shown_in {
+                    return;
                 }
+                // The field went without a press (its file was closed for it):
+                // the menu goes too, and the key is not the menu's to keep.
+                let there = window.focused(cx) == held;
+                _ = menu.update(cx, |menu, cx| {
+                    if there {
+                        menu.key_beside_focus(&event.keystroke, window, cx);
+                    } else {
+                        cx.emit(DismissEvent);
+                    }
+                });
             }
+        });
+        let left = held.map(|held| {
+            cx.on_blur(&held, window, |this, _, cx| {
+                if this.active.take().is_some() {
+                    cx.notify();
+                }
+            })
         });
         let away = cx.observe_window_activation(window, |this, window, cx| {
             if !window.is_window_active() && this.active.take().is_some() {
                 cx.notify();
             }
         });
-        self.put(menu, position, vec![keys, away], cx);
+        self.put(
+            menu,
+            position,
+            [Some(keys), Some(away), left]
+                .into_iter()
+                .flatten()
+                .collect(),
+            cx,
+        );
     }
 
     fn put(

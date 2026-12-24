@@ -184,7 +184,8 @@ impl<M: InputModeKind> InputBaseState<M> {
         let top = line_height * place.row + self.scroll_handle.offset().y;
         let fits = top >= px(0.) && top + line_height <= self.input_bounds.size.height;
         let covered = self.search_session.covered;
-        let behind_the_bar = top < covered.height
+        let behind_the_bar = self.search_session.open
+            && top < covered.height
             && self
                 .range_to_bounds(range)
                 .is_some_and(|at| at.right() > self.input_bounds.right() - covered.width);

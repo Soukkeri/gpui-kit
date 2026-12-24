@@ -1097,6 +1097,8 @@ mod tests {
         let input = held.borrow().clone().unwrap();
         let blurred = Rc::new(Cell::new(0));
         let _seen = cx.update(|window, cx| {
+            // Without this no focus event fires in a test window at all.
+            window.activate_window();
             input.update(cx, |input, cx| input.focus(window, cx));
             let blurred = blurred.clone();
             cx.subscribe(&input, move |_, event: &gpui_base::input::InputEvent, _| {
@@ -1132,6 +1134,18 @@ mod tests {
         draw(cx);
         assert!(!shown(cx));
 
+        // AltGr's character is a letter, not a chord.
+        open(cx);
+        cx.update(|window, cx| {
+            let mut at_sign = gpui::Keystroke::parse("ctrl-alt-2").unwrap();
+            at_sign.key_char = Some("@".into());
+            window.dispatch_keystroke(at_sign, cx);
+        });
+        draw(cx);
+        assert!(shown(cx));
+        cx.simulate_keystrokes("escape");
+        draw(cx);
+
         // A press on a row, 60 px down and right of the pointer's corner.
         open(cx);
         cx.simulate_click(at + point(px(30.), px(44.)), Modifiers::default());
@@ -1147,5 +1161,12 @@ mod tests {
                 "nothing was typed under the menu"
             );
         });
+
+        // The keyboard is taken from the field: the menu goes with it.
+        open(cx);
+        cx.update(|window, _| window.blur());
+        draw(cx);
+        assert_eq!(blurred.get(), 1);
+        assert!(!shown(cx));
     }
 }

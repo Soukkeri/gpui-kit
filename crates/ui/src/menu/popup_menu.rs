@@ -405,8 +405,14 @@ impl PopupMenu {
         cx: &mut Context<Self>,
     ) {
         let modifiers = keystroke.modifiers;
-        if modifiers.control || modifiers.alt || modifiers.platform {
+        // AltGr arrives as Ctrl and Alt with the character it types: a letter.
+        let typed = modifiers.control && modifiers.alt && keystroke.key_char.is_some();
+        if !typed && (modifiers.control || modifiers.alt || modifiers.platform) {
             self.dismiss(&Cancel, window, cx);
+            return;
+        }
+        if typed {
+            cx.stop_propagation();
             return;
         }
         match keystroke.key.as_str() {
